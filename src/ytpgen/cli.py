@@ -7,6 +7,7 @@ Usage examples:
     ytp auto <video_id> [--target 60]
     ytp render timeline.edl -o out.mp4
     ytp stats
+    ytp find "long live the new flesh" [-n 10] [--source ID]
     ytp serve [--port 7777]
 """
 
@@ -248,6 +249,16 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_find(args: argparse.Namespace) -> int:
+    hits = _db(_open_config(args)).find_speech(" ".join(args.query), limit=args.n, sources=args.source or None)
+    if args.json:
+        print(json.dumps(hits, indent=1))
+    for h in [] if args.json else hits:
+        m = lambda t: "%d:%04.1f" % divmod(t, 60)
+        print(f"{h['score']:.2f}  {h['source_id']:>4} {m(h['start_s'])}-{m(h['end_s'])}  {h['title'][:34]:34s}  {h['text']}")
+    return 0 if hits else 1
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     cfg = _open_config(args)
     from ytpgen.web.app import create_app
@@ -328,6 +339,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_render)
 
     sub.add_parser("stats", help="Library statistics").set_defaults(func=cmd_stats)
+
+    sp = sub.add_parser("find", help="Fuzzy speech search: who said something like this, and where")
+    sp.add_argument("query", nargs="+")
+    sp.add_argument("-n", type=int, default=10, help="hits to show")
+    sp.add_argument("--source", type=int, action="append", help="only this source id (repeatable)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_find)
 
     sp = sub.add_parser("serve", help="Local web UI")
     sp.add_argument("--port", type=int, default=7777)

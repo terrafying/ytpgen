@@ -9,10 +9,16 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import sqlite3
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def _norm(s: str) -> str:
+    """lowercase words only, no punctuation or apostrophes (the ASR writes "youre")"""
+    return " ".join(re.sub(r"[^a-z0-9 ]+", " ", s.lower().replace("'", "")).split())
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -322,6 +328,82 @@ class Index:
             ).fetchone()[0],
             "total_phones": c("SELECT COUNT(*) FROM words_phones").fetchone()[0],
         }
+
+    # ------------------------------------------------------------------
+    # Fuzzy speech search ("who said something like X, and where")
+    # ------------------------------------------------------------------
+
+    SPEECH_WIN, SPEECH_STRIDE = 40, 20  # words per indexed window; any span up to 20 words sits whole in one
+
+    def speech_index(self) -> None:
+        """(Re)build the trigram index of speech windows when the words table has changed. Windows are indexed with
+        the spaces removed, so ASR word-boundary errors ("video drone" for "videodrome") still share trigrams."""
+        c = self._conn
+        c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS speech_fts USING fts5("
+                  "text, source_id UNINDEXED, t0 UNINDEXED, t1 UNINDEXED, tokenize='trigram')")
+        c.execute("CREATE TABLE IF NOT EXISTS speech_meta (k TEXT PRIMARY KEY, v TEXT)")
+        stamp = "%d:%d" % tuple(c.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM words").fetchone())
+        row = c.execute("SELECT v FROM speech_meta WHERE k = 'stamp'").fetchone()
+        if row and row[0] == stamp:
+            return
+        c.execute("DELETE FROM speech_fts")
+        for (sid,) in c.execute("SELECT DISTINCT source_id FROM words").fetchall():
+            ws = c.execute("SELECT word_lower, start_s, end_s FROM words WHERE source_id = ? ORDER BY start_s",
+                           (sid,)).fetchall()
+            rows = []
+            for i in range(0, max(len(ws) - self.SPEECH_STRIDE, 1), self.SPEECH_STRIDE):
+                win = ws[i:i + self.SPEECH_WIN]
+                rows.append(("".join(_norm(w[0]).replace(" ", "") for w in win), sid, win[0][1], win[-1][2]))
+            c.executemany("INSERT INTO speech_fts (text, source_id, t0, t1) VALUES (?, ?, ?, ?)", rows)
+        c.execute("INSERT OR REPLACE INTO speech_meta (k, v) VALUES ('stamp', ?)", (stamp,))
+        c.commit()
+
+    def find_speech(self, query: str, limit: int = 10, sources: list[int] | None = None,
+                    candidates: int = 300) -> list[dict]:
+        """Spans of real speech that sound like *query*, best first: {source_id, title, start_s, end_s, text, score}.
+        Two stages (the shape of VideoSeek's subtitle search): trigram recall over the indexed windows, then each
+        candidate's words are slid against the query and scored by character similarity, spaces ignored, so every
+        hit comes with exact word times."""
+        from difflib import SequenceMatcher
+        q = _norm(query).replace(" ", "")
+        k = len(_norm(query).split())
+        grams = sorted({q[i:i + 3] for i in range(len(q) - 2)})
+        if not grams:
+            return []
+        self.speech_index()
+        where = " AND source_id IN (%s)" % ",".join("?" * len(sources)) if sources else ""
+        cands = self._conn.execute(
+            "SELECT source_id, t0, t1 FROM speech_fts WHERE speech_fts MATCH ?" + where
+            + " ORDER BY bm25(speech_fts) LIMIT ?",
+            [" OR ".join('"%s"' % g for g in grams), *(sources or []), candidates]).fetchall()
+        best: dict[tuple[int, float], dict] = {}
+        for sid, t0, t1 in cands:
+            ws = self._conn.execute("SELECT word, start_s, end_s FROM words WHERE source_id = ? AND start_s BETWEEN ? AND ?"
+                                    " ORDER BY start_s", (sid, t0, t1)).fetchall()
+            flat = [_norm(w[0]).replace(" ", "") for w in ws]
+            for i in range(len(ws)):
+                for n in range(max(1, k - 2), k + 3):
+                    if i + n > len(ws):
+                        break
+                    sm = SequenceMatcher(None, q, "".join(flat[i:i + n]), autojunk=False)
+                    if sm.real_quick_ratio() < 0.5 or sm.quick_ratio() < 0.5:
+                        continue
+                    r = sm.ratio()
+                    key = (sid, ws[i][1])
+                    if r > best.get(key, {}).get("score", 0):
+                        best[key] = {"source_id": sid, "start_s": ws[i][1], "end_s": ws[i + n - 1][2],
+                                     "text": " ".join(w[0] for w in ws[i:i + n]), "score": round(r, 3)}
+        hits: list[dict] = []
+        taken: list[tuple[int, float, float]] = []
+        for h in sorted(best.values(), key=lambda h: -h["score"]):  # one hit per stretch of speech
+            if any(h["source_id"] == s and h["start_s"] < e and a < h["end_s"] for s, a, e in taken):
+                continue
+            taken.append((h["source_id"], h["start_s"], h["end_s"]))
+            row = self.get_source(h["source_id"])
+            hits.append({**h, "title": row["title"] if row else ""})
+            if len(hits) == limit:
+                break
+        return hits
 
     def close(self) -> None:
         self._conn.close()
